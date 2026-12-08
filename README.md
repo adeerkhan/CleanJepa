@@ -83,9 +83,12 @@ Optional extras: `[vision]`, `[video]`, `[multimodal]`, `[wm]`, `[kernels]`. Mul
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2607.26056">INTACT</a> / <a href="https://arxiv.org/abs/2611.21596">SADL</a></b><br><code>--preset intact</code> · <code>--sadl-weight</code><br><sub><code>DirectPlanner</code> · <code>SADL</code> bridge</sub></td>
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2610.09457">DSReg</a> / <a href="https://arxiv.org/abs/2610.12349">SplitJEPA</a></b><br><code>--dsreg</code> · <code>--preset splitjepa</code><br><sub>Rotation head · <code>SplitProjector</code> · <code>eval_latents.py</code></sub></td>
 </tr>
+<tr>
+<td width="33%" valign="top"><b><a href="https://github.com/halcdev/playwm">PlayWM</a></b><br><code>train_playwm.py</code><br><sub><code>PlayWM</code> (value-trained encoder, steps-to-goal critic, proposer) · <code>PlayWMPlanner</code></sub></td>
+</tr>
 </table>
 
-Planners: `CEMSolver`, `MPPISolver`, `GradientPlanner`, `DirectPlanner`, and `LeWAMPlanner`.
+Planners: `CEMSolver`, `MPPISolver`, `GradientPlanner`, `DirectPlanner`, `LeWAMPlanner`, and `PlayWMPlanner`.
 
 ## Use it as a library
 

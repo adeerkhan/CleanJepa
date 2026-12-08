@@ -122,6 +122,7 @@ from cleanjepa.models import (
     JEPAWorldModel,
     LeWAM,
     MLPProjector,
+    PlayWM,
     SplitProjector,
     TokenPredictor,
     VideoViTEncoder,
@@ -162,6 +163,7 @@ from cleanjepa.planners import (
     LeWAMPlanner,
     MPCPolicy,
     MPPISolver,
+    PlayWMPlanner,
     build_planner,
 )
 
@@ -321,6 +323,7 @@ __all__ = [
     "LeWAM",
     "MLPProjector",
     "MultimodalJEPA",
+    "PlayWM",
     "SplitProjector",
     "TextTransformerEncoder",
     "TokenPredictor",
@@ -351,6 +354,7 @@ __all__ = [
     "LeWAMPlanner",
     "MPCPolicy",
     "MPPISolver",
+    "PlayWMPlanner",
     "build_planner",
     # Probes
     "AttentiveProbe",
