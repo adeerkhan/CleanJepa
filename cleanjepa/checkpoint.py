@@ -1,7 +1,8 @@
 """Rebuild world models (LeWM, DINO-WM, LpWM, token world models, INTACT, LeWAM, PlayWM) from
 training checkpoints.
 
-A `recipes/train_wm.py` or `recipes/train_lewam.py` checkpoint is a dict saved with `torch.save`:
+A `recipes/train_wm.py`, `recipes/train_lewam.py`, or `recipes/train_playwm.py` checkpoint is a dict
+saved with `torch.save`:
 
     {"format": "cleanjepa.wm/v1", "model": state_dict, "args": {flag: value},
      "action_stats": {"mean": (A_raw,), "std": (A_raw,)} or None, "data_fingerprint": ...,
@@ -83,17 +84,18 @@ def check_format(payload: dict) -> None:
 
 def build_world_model(
     cfg: dict, action_dim: int, device: torch.device | str = "cpu"
-) -> JEPAWorldModel | LeWAM:
+) -> JEPAWorldModel | LeWAM | PlayWM:
     """Build an untrained world model with the architecture that a training config describes.
 
     Args:
         cfg: Training arguments (`payload["args"]`), with resolved `img_size` and `patch_size`.
         action_dim: For "jepa", the model action dimension (raw action dim times frameskip); for
-            "lewam", the raw action dimension of one environment step.
+            "lewam", the raw action dimension of one environment step; for "playwm", the raw action
+            dimension (the width of `action_set`).
         device: Device for the parameters.
 
     Returns:
-        JEPAWorldModel or LeWAM (per `cfg["arch"]`) in train mode.
+        JEPAWorldModel, LeWAM, or PlayWM (per `cfg["arch"]`) in train mode.
     """
     img_size, patch_size = cfg.get("img_size", 224), cfg.get("patch_size", 14)
     if arch_of(cfg) == "playwm":
@@ -166,8 +168,8 @@ def resolve_config(payload: dict) -> dict:
 
 def load_world_model(
     path: str | Path, device: torch.device | str = "cpu"
-) -> tuple[JEPAWorldModel | LeWAM, dict, dict[str, torch.Tensor] | None]:
-    """Rebuild a trained model from a `recipes/train_wm.py` or `recipes/train_lewam.py` checkpoint.
+) -> tuple[JEPAWorldModel | LeWAM | PlayWM, dict, dict[str, torch.Tensor] | None]:
+    """Rebuild a trained model from a `train_wm.py`, `train_lewam.py`, or `train_playwm.py` checkpoint.
 
     Args:
         path: Checkpoint file.
@@ -181,7 +183,7 @@ def load_world_model(
     payload = torch.load(path, map_location=device)
     check_format(payload)
     cfg = resolve_config(payload)
-    # The action encoder's first layer maps (A,) actions, so its input width is the action dim.
+    # The action key has the action dim in its width: the action encoder's input, or `action_set` for PlayWM.
     action_dim = int(payload["model"][_ACTION_KEY[arch_of(cfg)]].shape[1])
     model = build_world_model(cfg, action_dim, device)
     model.load_state_dict(payload["model"])
@@ -205,9 +207,9 @@ def save_world_model(
 ) -> None:
     """Write a `cleanjepa.wm/v1` checkpoint that `load_world_model` can rebuild.
 
-    `img_size`/`patch_size` are copied from the model's encoder (both `ViTEncoder` and
-    `FrozenDINOv2Encoder` expose them), so the saved config records the sizes the run actually
-    trained at even when `args` still holds unresolved defaults; `args_resolved` is set so
+    `img_size`/`patch_size` are copied from the model's encoder when it exposes them
+    (`ViTEncoder`, `FrozenDINOv2Encoder`, and `PlayWMEncoder`), so the saved config records the
+    sizes the run actually trained at even when `args` still holds unresolved defaults; `args_resolved` is set so
     `resolve_config` keeps them. The write is atomic (sibling temp file plus `os.replace`), so an
     interrupted save cannot truncate a previous `epoch_*.pt` resume point. Parameter names of
     `torch.compile`d submodules lose their `_orig_mod.` prefix, so the checkpoint loads into an
@@ -216,8 +218,8 @@ def save_world_model(
 
     Raises:
         ValueError: `args` lacks a key `build_world_model` indexes, or the state_dict has no
-            `action_encoder.net.0.weight` ("lewam": `action_proj.weight`), where `load_world_model`
-            reads the action dim from.
+            `action_encoder.net.0.weight` ("lewam": `action_proj.weight`; "playwm": `action_set`),
+            where `load_world_model` reads the action dim from.
     """
     cfg = dict(args)
     encoder = getattr(model, "encoder", None)

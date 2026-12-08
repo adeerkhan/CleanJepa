@@ -89,6 +89,45 @@ def test_planner_candidate_zero_follows_the_proposer():
     assert not torch.allclose(acts[1], expected)  # The others do.
 
 
+def test_planner_rejects_max_rows_below_num_samples():
+    with pytest.raises(ValueError, match="max_rows"):
+        PlayWMPlanner(_model(), torch.zeros(2), torch.ones(2), horizon=2, num_samples=8, max_rows=4)
+
+
+def test_planner_max_rows_chunks_without_changing_the_plan():
+    m = _model()
+    m.world, m.critic = _ShiftWorld(), _SumCritic()
+    px, goal = torch.randn(3, 2, 3, 72, 72), torch.randn(3, 1, 3, 72, 72)
+    full = PlayWMPlanner(m, torch.zeros(2), torch.ones(2), horizon=2, num_samples=16, seed=0).plan(
+        px, goal, action_dim=2
+    )
+    chunked = PlayWMPlanner(
+        m, torch.zeros(2), torch.ones(2), horizon=2, num_samples=16, seed=0, max_rows=16
+    ).plan(px, goal, action_dim=2)
+    torch.testing.assert_close(chunked, full)
+
+
+def test_eval_plan_rejects_amp_for_playwm():
+    eval_plan = _load_recipe("eval_plan")
+    args = eval_plan.parse_args(["--env", "grid9-l1", "--planner", "playwm", "--amp", "bf16", "--ckpt", "x.pt"])
+    with pytest.raises(SystemExit, match="amp"):
+        eval_plan.make_planner(
+            args, _model(), {}, torch.device("cpu"), {"mean": torch.zeros(2), "std": torch.ones(2)}
+        )
+
+
+def test_eval_plan_rejects_max_batch_below_playwm_candidates():
+    eval_plan = _load_recipe("eval_plan")
+    args = eval_plan.parse_args(
+        ["--env", "grid9-l1", "--planner", "playwm", "--num-samples", "4", "--n-steps", "2",
+         "--max-batch", "4", "--ckpt", "x.pt"]
+    )  # fmt: skip
+    with pytest.raises(SystemExit, match="max_rows"):
+        eval_plan.make_planner(
+            args, _model(), {}, torch.device("cpu"), {"mean": torch.zeros(2), "std": torch.ones(2)}
+        )
+
+
 def test_checkpoint_round_trip(tmp_path):
     m = _model()
     for p in m.parameters():
@@ -155,7 +194,7 @@ def test_recipe_trains_resumes_and_plans_in_grid9(tmp_path, capsys):
     out = tmp_path / "plan.json"
     eval_plan.main(["--env", "grid9-l1", "--ckpt", str(run / "playwm.pt"), "--planner", "playwm", "--num-eval", "2",
                     "--budget", "2", "--num-samples", "4", "--n-steps", "2", "--device", "cpu",
-                    "--playwm-sigma", "0.3", "--max-batch", "4", "--out", str(out)])  # fmt: skip
+                    "--playwm-sigma", "0.3", "--max-batch", "8", "--out", str(out)])  # fmt: skip
     result = json.loads(out.read_text())
     assert result["config"]["playwm"] == {"num_samples": 8, "sigma": 0.3, "hold": 1, "score": "final", "snap": True}
     assert math.isfinite(result["metrics"]["success_rate"])
@@ -229,3 +268,81 @@ def test_a_truncated_resume_file_restarts_the_stage(tmp_path):
     assert train.load_resume(good, "cpu") is None
     assert not good.exists() and (tmp_path / "critic_resume.pt.corrupt").exists()
     assert train.load_resume(tmp_path / "missing.pt", "cpu") is None
+
+
+def test_proposer_stage_resumes_exactly(tmp_path):
+    train = _load_recipe("train_playwm")
+    torch.manual_seed(0)
+    phi, actions = torch.randn(4, 8, 8), torch.randn(4, 7, 2)
+    value = train.MLPValue(8, hidden=8)
+
+    def model():
+        torch.manual_seed(0)
+        return train.PlayWM(
+            2, 5, img_size=72, phi_dim=8, wm_channels=8, wm_blocks=1, critic_channels=8,
+            critic_hidden=16, prop_hidden=8, prop_layers=1,
+        )  # fmt: skip
+
+    resumed_run = tmp_path / "resumed"
+    resumed_run.mkdir()
+    (tmp_path / "full").mkdir()
+    first = train.parse_args(
+        ["--data", "x", "--save-dir", str(resumed_run), "--phi-dim", "8", "--prop-steps", "2",
+         "--prop-batch", "4", "--log-every", "1"]
+    )  # fmt: skip
+    m = model()
+    train.train_proposer(m, phi, actions, value, 4, first, resumed_run, torch.device("cpu"), train.Clock(0))
+    assert torch.load(resumed_run / "proposer_resume.pt", weights_only=False)["step"] == 2
+    first.prop_steps = 4
+    train.train_proposer(m, phi, actions, value, 4, first, resumed_run, torch.device("cpu"), train.Clock(0))
+    resumed = {k: v.clone() for k, v in m.proposer.state_dict().items()}
+
+    full = train.parse_args(
+        ["--data", "x", "--save-dir", str(tmp_path / "full"), "--phi-dim", "8", "--prop-steps", "4",
+         "--prop-batch", "4", "--log-every", "1"]
+    )  # fmt: skip
+    ref = model()
+    train.train_proposer(ref, phi, actions, value, 4, full, tmp_path / "full", torch.device("cpu"), train.Clock(0))
+    assert all(torch.equal(v, ref.proposer.state_dict()[k]) for k, v in resumed.items())
+
+
+def test_load_episodes_accepts_the_episode_idx_layout(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    import numpy as np
+    from helpers import _toy_h5
+
+    train = _load_recipe("train_playwm")
+    path = _toy_h5(tmp_path / "toy.h5", episodes=4, steps=5, size=72)
+    px, act, actions = train.load_episodes(path, n_episodes=3)
+    assert px.shape == (3, 5, 72, 72, 3) and act.shape == (3, 4, 2)
+    assert actions.shape[1] == 2
+
+    # The same rows with PlayWM's explicit bounds must load identically.
+    with h5py.File(path, "r+") as f:
+        f["ep_len"] = np.full(4, 5, dtype=np.int32)
+        f["ep_offset"] = np.arange(4, dtype=np.int64) * 5
+    px2, act2, _ = train.load_episodes(path, n_episodes=3)
+    assert torch.equal(px, px2) and torch.equal(act, act2)
+
+
+@pytest.mark.parametrize(
+    "columns, message",
+    [
+        ({"episode_idx": [0, 0, 1, 0], "step_idx": [0, 1, 0, 2]}, "episode id once"),
+        ({"episode_idx": [0, 0, 1, 1], "step_idx": [0, 1, 0, 2]}, "step_idx"),
+        ({}, "ep_len/ep_offset"),
+    ],
+)
+def test_load_episodes_rejects_unsupported_layouts(tmp_path, columns, message):
+    h5py = pytest.importorskip("h5py")
+    import numpy as np
+
+    train = _load_recipe("train_playwm")
+    path = tmp_path / "bad.h5"
+    with h5py.File(path, "w") as f:
+        f["pixels"] = np.zeros((4, 8, 8, 3), np.uint8)
+        f["action"] = np.zeros((4, 2), np.float32)
+        for key, value in columns.items():
+            f[key] = np.array(value, dtype=np.int64)
+    with pytest.raises(SystemExit, match=message):
+        train.load_episodes(path)

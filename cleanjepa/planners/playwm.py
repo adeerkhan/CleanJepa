@@ -35,7 +35,9 @@ class PlayWMPlanner:
         snap: Snap every imagined action to the nearest row of `model.action_set`.
         score: "final" (the critic on the last imagined map) or "min" (the fewest steps over the imagined maps).
         seed: Seeds the candidate noise.
-        max_rows: Candidate rollouts evaluated at once (bounds memory; the plan does not depend on it).
+        max_rows: Candidate rollouts evaluated at once, rounded down to whole tasks. It must be at
+            least `num_samples`, because one task's candidates are always imagined together; the
+            plan does not depend on it.
     """
 
     def __init__(
@@ -56,6 +58,11 @@ class PlayWMPlanner:
             raise ValueError(f"score must be 'final' or 'min', got {score!r}")
         if horizon < 1 or num_samples < 1 or hold < 1:
             raise ValueError("horizon, num_samples and hold must be positive")
+        if max_rows < num_samples:
+            raise ValueError(
+                f"max_rows={max_rows} is below num_samples={num_samples}; one task's candidates are "
+                "always evaluated together, so the effective minimum is num_samples."
+            )
         self.model, self.horizon, self.N, self.sigma, self.hold = model, horizon, num_samples, sigma, hold
         self.snap, self.score, self.max_rows = snap, score, max_rows
         dev = model.action_set.device
@@ -91,7 +98,7 @@ class PlayWMPlanner:
         eps[:, 0] = 0
         acts = torch.empty(B, N, h, A, device=dev)
         cost = torch.empty(B, N, device=dev)
-        tc = max(1, self.max_rows // N)
+        tc = self.max_rows // N
         for c0 in range(0, B, tc):
             c1 = min(B, c0 + tc)
             b, nb = c1 - c0, (c1 - c0) * N

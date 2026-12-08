@@ -37,15 +37,17 @@ planner the model's frame history, whose first frames repeat the start frame wit
 action between copies (`LeWAMPlanner` treats them as padding); swm shows only the newest frame, as
 LeWM's evaluation does.
 
-Precision: `--amp bf16` runs the encoder and world-model rollout under autocast; goal costs and the
-CEM/MPPI elite or weight computations stay FP32. The default is `none`, so existing protocols and
-timings keep their FP32 behavior.
+Precision: `--amp bf16` runs the CEM, MPPI, and gradient planners' encoder and world-model rollout
+under autocast; goal costs and the CEM/MPPI elite or weight computations stay FP32. LeWAM and
+PlayWM have no autocast path, so `--amp` is rejected for them instead of being recorded as used. The
+default is `none`, so existing protocols and timings keep their FP32 behavior.
 
 Memory: `--max-batch` caps how many candidate rollouts are evaluated at once and is the
-peak-memory knob; it splits the rollouts into chunks and leaves the plan unchanged. `--num-samples`
-(candidates per CEM iteration) also sets memory, but changes the planner. Patch representations
-need far more memory per candidate than CLS. When planning runs out of memory, lower `--max-batch`
-first, for example:
+peak-memory knob; it splits the rollouts into chunks and leaves the plan unchanged. For PlayWM one
+task's whole `--num-samples x --n-steps` candidate set is the minimum, so `--max-batch` must be at
+least that. `--num-samples` (candidates per CEM iteration) also sets memory, but changes the
+planner. Patch representations need far more memory per candidate than CLS. When planning runs out
+of memory, lower `--max-batch` first, for example:
   python recipes/eval_plan.py --env grid9-l1 --ckpt runs/grid9_l1/epoch_10.pt --max-batch 4
 
 Toy and Grid9 have no official evaluation code: their protocol follows LeWM's MPC evaluation on
@@ -124,7 +126,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--topk", type=int, default=None, help="CEM elites (swm: 30, otherwise the best tenth).")
     p.add_argument("--var-scale", type=float, default=1.0, help="CEM initial std (normalized action units).")
     p.add_argument("--warm-start", action="store_true", help="CEM: carry the unexecuted plan tail as the next initial mean.")
-    p.add_argument("--max-batch", type=int, default=None, help="Candidate rollouts at once (bounds memory).")
+    p.add_argument("--max-batch", type=int, default=None,
+                   help="Candidate rollouts at once (bounds memory; PlayWM needs at least --num-samples x --n-steps).")  # fmt: skip
     p.add_argument("--mppi-noise-std", type=float, default=1.0, help="mppi: fixed sampling std of the action perturbations.")
     p.add_argument("--amp", choices=["none", "bf16"], default="none",
                    help="Autocast dtype for planner rollouts; costs stay FP32 (default: none).")  # fmt: skip
@@ -262,8 +265,13 @@ def make_planner(
     if (args.planner == "playwm") != isinstance(model, PlayWM):
         raise SystemExit("--planner playwm and train_playwm.py checkpoints go together.")
     if args.planner == "playwm":
-        return PlayWMPlanner(model, action_stats["mean"], action_stats["std"], horizon=args.horizon, seed=args.seed,
-                             **playwm_settings(args, cfg))  # fmt: skip
+        if args.amp != "none":
+            raise SystemExit("--amp does not apply to --planner playwm, which has no autocast path.")
+        try:
+            return PlayWMPlanner(model, action_stats["mean"], action_stats["std"], horizon=args.horizon,
+                                 seed=args.seed, **playwm_settings(args, cfg))  # fmt: skip
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     if args.planner == "lewam" and not lewam:
         raise SystemExit("--planner lewam needs a train_lewam.py checkpoint.")
     if args.planner == "direct" and getattr(model, "intent_actor", None) is None:

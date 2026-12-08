@@ -14,6 +14,9 @@ stages in order, each on the outputs of the earlier ones:
                 steps on the dataset's actions; loss = map error + w * phi error (w equalizes them on the first batch).
   5. critic     The steps-to-goal critic on [M_s, M_g], GCIVL.
 
+Data: an HDF5 file with either PlayWM's `ep_len`/`ep_offset` columns or the other CleanJepa recipes'
+`episode_idx`/`step_idx` layout. Episodes must have one length and be stored contiguously.
+
 GCIVL (OGBench's goal-conditioned implicit V-learning, as PlayWM uses it): reward -1 per step, 0 when the goal is
 reached, gamma 0.99, twin values trained with expectile TD (tau 0.5) against an EMA target (rate 0.005), targets
 clipped to [-1 / (1 - gamma), 0]. Goals are hindsight only: 20% the state itself, 50% a geometric future frame of
@@ -110,13 +113,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 # ---------------------------------------------------------------------------------------------- data
 
 
+def _episode_bounds(f: h5py.File, n_episodes: int) -> tuple[np.ndarray, np.ndarray]:
+    """Episode lengths and row offsets from `ep_len`/`ep_offset`, or the other recipes' `episode_idx`/`step_idx`."""
+    if "ep_len" in f and "ep_offset" in f:
+        lens, offs = f["ep_len"][:], f["ep_offset"][:]
+    elif "episode_idx" in f and "step_idx" in f:
+        ep, step = f["episode_idx"][:], f["step_idx"][:]
+        starts = np.concatenate([[0], np.flatnonzero(np.diff(ep)) + 1])
+        lens = np.diff(np.concatenate([starts, [len(ep)]]))
+        if len(np.unique(ep)) != len(starts) or np.any(np.diff(ep) < 0):
+            raise SystemExit(
+                "train_playwm.py needs each episode id once, stored contiguously (episode_idx non-decreasing)."
+            )
+        if any(not np.array_equal(step[s : s + n], np.arange(n)) for s, n in zip(starts, lens, strict=True)):
+            raise SystemExit("train_playwm.py needs step_idx = 0, .., ep_len - 1 inside each episode.")
+        offs = starts
+    else:
+        raise SystemExit(
+            "train_playwm.py needs ep_len/ep_offset or the other recipes' episode_idx/step_idx columns."
+        )
+    if n_episodes:
+        lens, offs = lens[:n_episodes], offs[:n_episodes]
+    return lens, offs
+
+
 def load_episodes(path: str, n_episodes: int = 0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """-> pixels (E, F, H, W, 3) uint8, actions (E, F - 1, A) float32 (action t leads from frame t to t + 1),
-    and the distinct actions (K, A). Every episode must have the same length F."""
+    and the distinct actions (K, A). Every episode must have the same length F.
+
+    Reads either PlayWM's `ep_len`/`ep_offset` columns or the `episode_idx`/`step_idx` layout of the other
+    CleanJepa HDF5 datasets; both must store each episode contiguously.
+    """
     with h5py.File(path, "r") as f:
-        lens, offs = f["ep_len"][:], f["ep_offset"][:]
-        if n_episodes:
-            lens, offs = lens[:n_episodes], offs[:n_episodes]
+        lens, offs = _episode_bounds(f, n_episodes)
         if len(set(lens.tolist())) != 1:
             raise SystemExit("train_playwm.py needs episodes of one length.")
         F = int(lens[0])
@@ -374,16 +403,26 @@ def train_td_table(name, net, twins, table, n_train, steps, batch, seed, a, out,
     return net
 
 
-def train_proposer(model: PlayWM, phi, actions, value: MLPValue, n_train, a, dev, clock) -> None:  # noqa: ANN001
-    """Stage 3: advantage-weighted regression of the dataset's actions on [phi_{t-1}, phi_t, phi_{t+k}]."""
+def train_proposer(model: PlayWM, phi, actions, value: MLPValue, n_train, a, out: Path, dev, clock) -> None:  # noqa: ANN001
+    """Stage 3: advantage-weighted regression of the dataset's actions on [phi_{t-1}, phi_t, phi_{t+k}].
+
+    Writes `<out>/proposer_resume.pt` at every log point and continues from it on a rerun.
+    """
     torch.manual_seed(a.seed + 3)
     net = model.proposer.to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=LR)
     g = torch.Generator(device=dev).manual_seed(a.seed + 3)
     A = actions.to(dev)
-    L, B, t_stage = A.shape[1], a.prop_batch, time.time()
+    L, B = A.shape[1], a.prop_batch
+    rpath, step = out / "proposer_resume.pt", 0
+    rb = load_resume(rpath, dev)
+    if rb is not None:
+        net.load_state_dict(rb["net"]), opt.load_state_dict(rb["opt"])
+        g.set_state(rb["gen"].cpu())
+        step = int(rb["step"])
+    start, t_stage = step, time.time()
     value.eval()
-    for step in range(1, a.prop_steps + 1):
+    while step < a.prop_steps:
         e = torch.randint(0, n_train, (B,), generator=g, device=dev)
         t = torch.randint(0, L, (B,), generator=g, device=dev)
         kmax = torch.clamp(L - t, max=K_MAX)
@@ -397,9 +436,11 @@ def train_proposer(model: PlayWM, phi, actions, value: MLPValue, n_train, a, dev
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
-        clock.check("proposer", step, 0, a.prop_steps, t_stage)
+        step += 1
+        clock.check("proposer", step, start, a.prop_steps, t_stage)
         if step % a.log_every == 0 or step == a.prop_steps:
             print(f"[PlayWM] proposer step {step} loss {check_loss('proposer', step, loss):.5f}", flush=True)
+            save_resume(rpath, net=net.state_dict(), opt=opt.state_dict(), gen=g.get_state(), step=step)
 
 
 @torch.no_grad()
@@ -546,7 +587,7 @@ def probe_speed(model: PlayWM, frames: Frames, actions, n_train, a, dev, steps: 
         value = MLPValue(a.phi_dim).to(dev)
         timed("phi_value", lambda n, d: train_td_table("phi_value", value, lambda v, s_, g: v.twins(s_, g), phi,
                                                        n_train, n, a.phi_batch, 0, ns(n), d, dev, off))  # fmt: skip
-        timed("proposer", lambda n, d: train_proposer(m, phi, actions, value, n_train, ns(n), dev, off))
+        timed("proposer", lambda n, d: train_proposer(m, phi, actions, value, n_train, ns(n), d, dev, off))
         timed("world", lambda n, d: train_world(m, maps, phi, actions, n_train, ns(n), d, dev, off))
         timed("critic", lambda n, d: train_td_table("critic", m.critic, lambda v, s_, g: v.twins(s_, g), maps, n_train,
                                                     n, a.critic_batch, 0, ns(n), d, dev, off))  # fmt: skip
@@ -643,7 +684,7 @@ def main(argv: list[str] | None = None) -> None:
         torch.save(value.state_dict(), out / "phi_value.pt")
     value.load_state_dict(torch.load(out / "phi_value.pt", map_location=dev))
     if not (out / "proposer.pt").exists():
-        train_proposer(model, phi, actions, value, n_train, a, dev, clock)
+        train_proposer(model, phi, actions, value, n_train, a, out, dev, clock)
         torch.save(model.proposer.state_dict(), out / "proposer.pt")
     model.proposer.load_state_dict(torch.load(out / "proposer.pt", map_location=dev))
     if not (out / "world.pt").exists():
