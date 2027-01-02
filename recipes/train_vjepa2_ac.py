@@ -468,7 +468,7 @@ def main(argv: list[str] | None = None) -> None:
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         scheduler.load_state_dict(ckpt["scheduler"])
-        if scaler is not None and "scaler" in ckpt:
+        if "scaler" in ckpt:
             scaler.load_state_dict(ckpt["scaler"])
         start_epoch, global_step = ckpt["epoch"] + 1, ckpt["global_step"]
         print(f"[CleanJepa] resumed from {args.resume} (next epoch={start_epoch}, global_step={global_step})")
@@ -500,13 +500,9 @@ def main(argv: list[str] | None = None) -> None:
                 loss = tf_loss + ar_loss
 
             optimizer.zero_grad(set_to_none=True)
-            if scaler is not None:
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
             lr_used = scheduler.get_last_lr()[0]
             scheduler.step()
             global_step += 1
@@ -537,7 +533,7 @@ def main(argv: list[str] | None = None) -> None:
                 "provenance": provenance, "steps_per_epoch": len(loader), "epoch": epoch, "global_step": global_step,
                 "model_config": model_config, "action_stats": action_stats,
             }  # fmt: skip
-            if scaler is not None:
+            if scaler.is_enabled():
                 payload["scaler"] = scaler.state_dict()
             torch.save(payload, save_dir / f"epoch_{epoch:02d}.pt")
 

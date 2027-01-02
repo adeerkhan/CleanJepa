@@ -2,9 +2,12 @@
 
 import pytest
 import torch
+from torch.utils.data import IterableDataset
 
 from cleanjepa import gpu_normalize_pixels
+from cleanjepa.configs import TrainConfig
 from cleanjepa.data import HDF5FrameDataset, HDF5TrajectoryDataset, HDF5VideoClipDataset
+from cleanjepa.data.loaders import build_pretrain_loaders, holdout_split
 
 
 def test_hdf5_dataset_windows_and_actions(tmp_path):
@@ -412,3 +415,63 @@ def test_hdf5_frame_reopens_on_pid_change_and_trajectory_skips_short_episodes(mo
     assert torch.equal(first, second)
     first_handle.close()
     frames._file.close()
+
+
+def test_holdout_split_is_fixed_and_keeps_a_training_batch():
+    train, val = holdout_split(range(40), batch_size=8)
+    assert len(val) == 4 and sorted([*train, *val]) == list(range(40))
+    assert list(holdout_split(range(40), batch_size=8)[1]) == list(val)
+    # Validation gets at least 2 samples, and never any that training needs for one batch.
+    assert [len(part) for part in holdout_split(range(10), batch_size=8)] == [8, 2]
+    assert holdout_split(range(9), batch_size=8) == (range(9), None)
+
+
+def _loaders(train, val=None, *, batch_size=4, rank=0, world_size=1, seed=0):
+    cfg = TrainConfig()
+    cfg.data.batch_size, cfg.data.num_workers = batch_size, 0
+    return build_pretrain_loaders(
+        cfg.data,
+        train,
+        val,
+        rank=rank,
+        world_size=world_size,
+        pin_memory=False,
+        shuffle_rng=torch.Generator().manual_seed(seed),
+    )
+
+
+def test_pretrain_loaders_shuffle_by_seed_and_leave_the_global_rng_alone():
+    rng = torch.get_rng_state()
+    train, val = _loaders(range(10), range(10, 13))
+    batches = [b.tolist() for b in train]
+    assert torch.equal(torch.get_rng_state(), rng)
+    # The last partial batch is dropped in training and kept, in order, in validation.
+    assert [len(b) for b in batches] == [4, 4] and len({i for b in batches for i in b}) == 8
+    assert [b.tolist() for b in val] == [[10, 11, 12]]
+    assert [b.tolist() for b in _loaders(range(10))[0]] == batches
+    assert [b.tolist() for b in _loaders(range(10), seed=1)[0]] != batches
+
+
+def test_pretrain_loaders_split_the_global_batch_over_ranks():
+    seen = []
+    for rank in (0, 1):
+        train, val = _loaders(range(16), range(3), rank=rank, world_size=2)
+        train.sampler.set_epoch(1)
+        batches = [b.tolist() for b in train]
+        assert [len(b) for b in batches] == [2, 2, 2, 2]
+        assert [b.tolist() for b in val] == [[0, 1], [2]]  # Every rank validates on all samples.
+        seen += [i for b in batches for i in b]
+    assert sorted(seen) == list(range(16))
+
+
+def test_pretrain_loaders_take_streams_and_reject_impossible_batches():
+    class Stream(IterableDataset):
+        def __iter__(self):
+            return iter(range(10))
+
+    train, val = _loaders(Stream())
+    assert val is None and [b.tolist() for b in train] == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    with pytest.raises(SystemExit, match=r"batch_size \(5\) must be divisible by world_size \(2\)"):
+        _loaders(range(16), batch_size=5, world_size=2)
+    with pytest.raises(SystemExit, match=r"batch_size=8 is larger than the training dataset \(7 "):
+        _loaders(range(7), batch_size=8)

@@ -619,13 +619,24 @@ def resolve_amp(amp: str, device: torch.device) -> tuple[bool, torch.dtype, bool
     raise ValueError(f"Unsupported --amp {amp!r}; expected one of 'none', 'bf16', 'fp16', 'fp8'.")
 
 
-def make_grad_scaler(enabled: bool) -> Any | None:
-    """Return a CUDA `GradScaler` compatible with PyTorch 2.1+, or `None` when disabled."""
-    if not enabled:
-        return None
+def make_grad_scaler(enabled: bool) -> Any:
+    """Return a CUDA `GradScaler` compatible with PyTorch 2.1+.
+
+    A disabled scaler passes the loss and the optimizer step through unchanged, so one training step
+    serves every precision.
+    """
     if hasattr(torch.amp, "GradScaler"):
-        return torch.amp.GradScaler("cuda")
-    return torch.cuda.amp.GradScaler()
+        return torch.amp.GradScaler("cuda", enabled=enabled)
+    return torch.cuda.amp.GradScaler(enabled=enabled)
+
+
+def clip_grad_norm(params: Iterable[torch.Tensor], max_norm: float) -> float:
+    """Clip the total gradient norm to `max_norm` and return its value before clipping.
+
+    `max_norm=0` only measures. The norm covers all shards of FSDP2 parameters.
+    """
+    norm = nn.utils.clip_grad_norm_(params, max_norm if max_norm > 0 else float("inf"))
+    return float((norm.full_tensor() if hasattr(norm, "full_tensor") else norm).item())
 
 
 def autocast_context(

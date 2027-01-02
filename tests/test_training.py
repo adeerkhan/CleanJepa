@@ -10,6 +10,7 @@ from cleanjepa.training import (
     NOT_RECORDED,
     append_jsonl,
     autocast_context,
+    clip_grad_norm,
     make_grad_scaler,
     multiview_prediction_loss,
     prepare_save_dir,
@@ -487,16 +488,49 @@ def test_cpu_sync_batchnorm1d_matches_full_batch(monkeypatch):
     torch.testing.assert_close(local.eval()(full_x[:3]), full_eval, atol=1e-6, rtol=1e-6)
 
 
-def test_make_grad_scaler_and_autocast_context_compat(monkeypatch):
-    assert make_grad_scaler(False) is None
+@pytest.mark.parametrize(("max_norm", "expected"), [(1.0, [0.6, 0.0]), (10.0, [3.0, 0.0]), (0.0, [3.0, 0.0])])
+def test_clip_grad_norm_returns_the_norm_before_clipping(max_norm, expected):
+    params = [torch.nn.Parameter(torch.zeros(2)), torch.nn.Parameter(torch.zeros(1))]
+    params[0].grad, params[1].grad = torch.tensor([3.0, 0.0]), torch.tensor([4.0])
+    assert clip_grad_norm(params, max_norm) == 5.0
+    torch.testing.assert_close(params[0].grad, torch.tensor(expected))
 
-    monkeypatch.setattr(torch.amp, "GradScaler", lambda device: ("amp", device), raising=False)
-    assert make_grad_scaler(True) == ("amp", "cuda")
+
+def test_disabled_grad_scaler_leaves_the_training_step_unchanged():
+    def train(scaler):
+        torch.manual_seed(0)
+        model = torch.nn.Linear(3, 1)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+        for x in torch.randn(3, 4, 3):
+            optimizer.zero_grad(set_to_none=True)
+            loss = model(x).pow(2).mean()
+            if scaler is None:
+                loss.backward()
+                optimizer.step()
+            else:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                scaler.step(optimizer)
+                scaler.update()
+        return model.weight.detach()
+
+    scaler = make_grad_scaler(False)
+    assert not scaler.is_enabled()
+    assert torch.equal(train(scaler), train(None))
+
+
+def test_make_grad_scaler_and_autocast_context_compat(monkeypatch):
+    monkeypatch.setattr(
+        torch.amp, "GradScaler", lambda device, enabled: ("amp", device, enabled), raising=False
+    )
+    assert make_grad_scaler(True) == ("amp", "cuda", True)
+    assert make_grad_scaler(False) == ("amp", "cuda", False)
 
     # Simulate PyTorch 2.1/2.2 where torch.amp.GradScaler does not exist yet.
     monkeypatch.delattr(torch.amp, "GradScaler", raising=False)
-    monkeypatch.setattr(torch.cuda.amp, "GradScaler", lambda: ("cuda.amp", None))
-    assert make_grad_scaler(True) == ("cuda.amp", None)
+    monkeypatch.setattr(torch.cuda.amp, "GradScaler", lambda enabled: ("cuda.amp", enabled))
+    assert make_grad_scaler(True) == ("cuda.amp", True)
+    assert make_grad_scaler(False) == ("cuda.amp", False)
 
     # Enabled CPU bf16 autocast casts eligible matmuls for both string mode and resolved dtype.
     x = torch.ones(2, 2)

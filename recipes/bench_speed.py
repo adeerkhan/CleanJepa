@@ -330,13 +330,9 @@ def _benchmark_image_pretrain(
                 pred = pred_run(ctx, ctx_idx, tgt_idx, num_target_blocks=num_target_blocks)
                 loss = F.smooth_l1_loss(pred.float(), tgt)
             optimizer.zero_grad(set_to_none=True)
-            if scaler is not None and scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
             ema.update(encoder, momentum=0.996)
 
         num_params = sum(p.numel() for p in params)
@@ -418,13 +414,9 @@ def _benchmark_image_pretrain(
             reg_loss = reg_out[0] if isinstance(reg_out, tuple) else reg_out
             loss = pred_loss + reg_weight * reg_loss
             optimizer.zero_grad(set_to_none=True)
-            if scaler is not None and scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
 
         num_params = sum(p.numel() for p in params)
 
@@ -530,13 +522,9 @@ def _benchmark_video_pretrain(
             pred = pred_run(ctx, ctx_idx, tgt_idx)
             loss = F.l1_loss(pred.float(), tgt)
         optimizer.zero_grad(set_to_none=True)
-        if scaler is not None and scaler.is_enabled():
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            loss.backward()
-            optimizer.step()
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
         ema.update(encoder, momentum=0.998)
 
     times_t = torch.tensor(measure(step_fn), dtype=torch.float64)
@@ -775,13 +763,9 @@ def main(argv: list[str] | None = None) -> None:
                     pred = model.predict(emb[:, history], model.encode_actions(actions)[:, history])
                     loss = (pred.float() - emb[:, 1:].float()).pow(2).mean() + 0.09 * sigreg(emb)
             optimizer.zero_grad(set_to_none=True)
-            if scaler is not None and scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
 
         times = measure(train_step)
         times_t = torch.tensor(times)

@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from cleanjepa.configs.schema import ObjectiveConfig
 from cleanjepa.primitives import (
     VALID_ATTENTION_BACKENDS,
     _dispatch_branch_prefix_attention,
@@ -78,6 +79,24 @@ class MLPProjector(nn.Module):
             y = self.net(h)
         y = y.reshape(*orig_shape, -1)
         return rep_relu(y) if self.relu_out else y
+
+
+def build_projector(cfg: ObjectiveConfig, embed_dim: int) -> nn.Module:
+    """Build the projector that maps encoder features of width `embed_dim` to the objective.
+
+    Without `cfg.use_projector` the features pass through. `cleanjepa.training.resolve_projector`
+    fills the sizes that the config leaves open.
+    """
+    if not cfg.use_projector:
+        return nn.Identity()
+    return MLPProjector(
+        embed_dim,
+        cfg.proj_dim,
+        hidden_dim=cfg.proj_hidden_dim,
+        relu_out=(cfg.name == "rdmreg"),
+        use_bn=cfg.use_bn,
+        cosine_out=cfg.cosine_out,
+    )
 
 
 class SplitProjector(nn.Module):

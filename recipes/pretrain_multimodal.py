@@ -72,8 +72,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.utils.data import DataLoader, Dataset, IterableDataset, RandomSampler, Subset
-from torch.utils.data.distributed import DistributedSampler
+from torch.utils.data import DataLoader, Dataset, IterableDataset
 
 from cleanjepa import (
     EMAEncoder,
@@ -95,6 +94,7 @@ from cleanjepa.configs import (
     save_config,
     to_dict,
 )
+from cleanjepa.data.loaders import build_pretrain_loaders, holdout_split
 from cleanjepa.data.multimodal import SimpleHashTokenizer, build_multimodal_dataset
 from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, init_distributed
 from cleanjepa.models.multimodal import build_multimodal_model
@@ -108,6 +108,7 @@ from cleanjepa.training import (
     append_jsonl,
     autocast_context,
     call_regularizer,
+    clip_grad_norm,
     compute_wd,
     dataset_fingerprint,
     export_pretrained_bundle,
@@ -203,14 +204,7 @@ def make_datasets(
     if cfg.eval_every <= 0 or isinstance(train_ds, IterableDataset):
         return train_ds, None
 
-    total = len(train_ds)
-    if total >= cfg.data.batch_size + 2:
-        val_count = min(max(2, int(total * 0.1)), total - cfg.data.batch_size)
-        perm = torch.randperm(total, generator=torch.Generator().manual_seed(0)).tolist()
-        val_indices = perm[:val_count]
-        train_indices = perm[val_count:]
-        return Subset(train_ds, train_indices), Subset(train_ds, val_indices)
-    return train_ds, None
+    return holdout_split(train_ds, cfg.data.batch_size)
 
 
 @torch.no_grad()
@@ -269,15 +263,8 @@ def _sync_and_clip_grads(
         )
     if fsdp2 and logit_scale_mod is not None:
         scale_params = [p for p in logit_scale_mod.parameters() if p.grad is not None]
-        gn_m = torch.nn.utils.clip_grad_norm_(model_params, float("inf"))
-        gn_m_val = float((gn_m.full_tensor() if hasattr(gn_m, "full_tensor") else gn_m).item())
-        gn_s_val = (
-            float(torch.nn.utils.clip_grad_norm_(scale_params, float("inf")).item())
-            if scale_params
-            else 0.0
-        )
-        total_norm = math.hypot(gn_m_val, gn_s_val)
-        if math.isfinite(max_norm) and total_norm > max_norm:
+        total_norm = math.hypot(clip_grad_norm(model_params, 0), clip_grad_norm(scale_params, 0))
+        if 0 < max_norm < total_norm:
             coef = max_norm / (total_norm + 1e-6)
             for param in (*model_params, *scale_params):
                 if param.grad is not None:
@@ -288,8 +275,7 @@ def _sync_and_clip_grads(
         if logit_scale_mod is not None
         else list(model_params)
     )
-    gn = torch.nn.utils.clip_grad_norm_(params, max_norm)
-    return float((gn.full_tensor() if hasattr(gn, "full_tensor") else gn).item())
+    return clip_grad_norm(params, max_norm)
 
 
 def _effective_align_temp(
@@ -485,10 +471,6 @@ def validate(
     logit_scale: LogitScale | nn.Parameter | torch.Tensor | None = None,
 ) -> dict[str, float]:
     """Evaluate held-out validation loss, latent health, and retrieval R@1 without mutating RNG."""
-    cpu_rng_state = torch.get_rng_state()
-    cuda_rng_state = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
-    torch.manual_seed(0)
-
     bidirectional = cfg.predictor.bidirectional
     modules_to_eval = [m for m in (model, ema) if m is not None]
     total_samples = 0
@@ -501,53 +483,50 @@ def validate(
     direct_vis_all: list[torch.Tensor] = []
     direct_txt_all: list[torch.Tensor] = []
 
-    try:
-        with ExitStack() as stack:
-            for mod in modules_to_eval:
-                stack.enter_context(eval_mode(mod))
-            for batch_idx, batch in enumerate(val_loader):
-                if batch_idx >= MAX_VAL_BATCHES:
-                    break
-                images, input_ids, attention_mask, _ = batch
-                non_blocking = device.type == "cuda"
-                px = gpu_normalize_pixels(
-                    images.to(device, non_blocking=non_blocking),
-                    img_size=cfg.encoder.img_size,
+    fork_devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=fork_devices), ExitStack() as stack:
+        torch.manual_seed(0)
+        for mod in modules_to_eval:
+            stack.enter_context(eval_mode(mod))
+        for batch_idx, batch in enumerate(val_loader):
+            if batch_idx >= MAX_VAL_BATCHES:
+                break
+            images, input_ids, attention_mask, _ = batch
+            non_blocking = device.type == "cuda"
+            px = gpu_normalize_pixels(
+                images.to(device, non_blocking=non_blocking),
+                img_size=cfg.encoder.img_size,
+            )
+            input_ids = input_ids.to(device, non_blocking=non_blocking)
+            attention_mask = attention_mask.to(device, non_blocking=non_blocking)
+            bsz = px.size(0)
+            loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, direct_vis, direct_txt, _ = (
+                multimodal_forward_loss(
+                    pixels=px,
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    model_run=model,
+                    ema=ema,
+                    objective=objective,
+                    bidirectional=bidirectional,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                    reg_weight=cfg.objective.weight,
+                    align_weight=cfg.objective.align_weight,
+                    align_temp=cfg.objective.align_temp,
+                    logit_scale=logit_scale,
                 )
-                input_ids = input_ids.to(device, non_blocking=non_blocking)
-                attention_mask = attention_mask.to(device, non_blocking=non_blocking)
-                bsz = px.size(0)
-                loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, direct_vis, direct_txt, _ = (
-                    multimodal_forward_loss(
-                        pixels=px,
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        model_run=model,
-                        ema=ema,
-                        objective=objective,
-                        bidirectional=bidirectional,
-                        device=device,
-                        amp_dtype=amp_dtype,
-                        use_amp=use_amp,
-                        reg_weight=cfg.objective.weight,
-                        align_weight=cfg.objective.align_weight,
-                        align_temp=cfg.objective.align_temp,
-                        logit_scale=logit_scale,
-                    )
-                )
-                total_samples += bsz
-                sum_loss += float(loss.item()) * bsz
-                sum_pred += float(pred_loss.item()) * bsz
-                sum_reg += float(reg_loss.item()) * bsz
-                sum_cos += float(cos_sim.item()) * bsz
-                vis_all.append(vis_align.cpu())
-                txt_all.append(txt_align.cpu())
-                direct_vis_all.append(direct_vis.cpu())
-                direct_txt_all.append(direct_txt.cpu())
-    finally:
-        torch.set_rng_state(cpu_rng_state)
-        if cuda_rng_state is not None:
-            torch.cuda.set_rng_state(cuda_rng_state, device)
+            )
+            total_samples += bsz
+            sum_loss += float(loss.item()) * bsz
+            sum_pred += float(pred_loss.item()) * bsz
+            sum_reg += float(reg_loss.item()) * bsz
+            sum_cos += float(cos_sim.item()) * bsz
+            vis_all.append(vis_align.cpu())
+            txt_all.append(txt_align.cpu())
+            direct_vis_all.append(direct_vis.cpu())
+            direct_txt_all.append(direct_txt.cpu())
 
     if total_samples == 0:
         return {}
@@ -585,13 +564,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     dist_strategy = cfg.system.dist_strategy
 
     try:
-        if cfg.data.batch_size % world_size != 0:
-            raise SystemExit(
-                f"data.batch_size={cfg.data.batch_size} must be divisible by "
-                f"world_size={world_size}."
-            )
-        rank_batch = cfg.data.batch_size // world_size
-
         torch.manual_seed(cfg.system.seed)
         enable_fast_math()
         device = dist_device if distributed else pick_device(cfg.system.device)
@@ -612,56 +584,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         train_ds, val_ds = make_datasets(cfg, tokenizer)
         is_iterable = isinstance(train_ds, IterableDataset)
         shuffle_rng = torch.Generator()
-        train_sampler: DistributedSampler[Any] | None = None
         pin_memory = device.type == "cuda"
-        if is_iterable:
-            train_loader: DataLoader[Any] = DataLoader(
-                train_ds,
-                batch_size=rank_batch,
-                drop_last=True,
-                num_workers=cfg.data.num_workers,
-                pin_memory=pin_memory,
-            )
-            steps_per_epoch = cfg.steps_per_epoch
-        else:
-            if distributed:
-                train_sampler = DistributedSampler(
-                    train_ds,
-                    num_replicas=world_size,
-                    rank=rank,
-                    shuffle=True,
-                    drop_last=True,
-                    seed=cfg.system.seed,
-                )
-                sampler: Any = train_sampler
-            else:
-                sampler = RandomSampler(train_ds, generator=shuffle_rng)
-            train_loader = DataLoader(
-                train_ds,
-                batch_size=rank_batch,
-                sampler=sampler,
-                drop_last=True,
-                num_workers=cfg.data.num_workers,
-                pin_memory=pin_memory,
-                generator=torch.Generator(),
-            )
-            steps_per_epoch = len(train_loader)
-            if steps_per_epoch == 0:
-                raise SystemExit(
-                    f"data.batch_size={cfg.data.batch_size} is larger than the training dataset "
-                    f"({len(train_ds)} samples)."
-                )
-
-        val_loader: DataLoader[Any] | None = None
-        if val_ds is not None:
-            val_loader = DataLoader(
-                val_ds,
-                batch_size=min(rank_batch, len(val_ds)),
-                shuffle=False,
-                drop_last=False,
-                num_workers=cfg.data.num_workers,
-                pin_memory=pin_memory,
-            )
+        train_loader, val_loader = build_pretrain_loaders(
+            cfg.data,
+            train_ds,
+            val_ds,
+            rank=rank,
+            world_size=world_size,
+            pin_memory=pin_memory,
+            shuffle_rng=shuffle_rng,
+        )
+        train_sampler = train_loader.sampler if distributed and not is_iterable else None
+        steps_per_epoch = cfg.steps_per_epoch if is_iterable else len(train_loader)
 
         raw_model: nn.Module = build_multimodal_model(
             cfg.encoder, cfg.predictor, relu_out=(cfg.objective.name == "rdmreg")
@@ -726,7 +660,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         scaler = make_grad_scaler(use_scaler)
         if resume_ckpt is not None:
             load_optimizer_state_dict(optimizer, resume_ckpt["optimizer"])
-            if scaler is not None and "scaler" in resume_ckpt:
+            if "scaler" in resume_ckpt:
                 scaler.load_state_dict(resume_ckpt["scaler"])
 
         lr_schedule = make_lr_schedule(
@@ -758,7 +692,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         for epoch in range(start_epoch, cfg.epochs + 1):
             epoch_seed = seed_epoch(cfg.system.seed, epoch, shuffle_rng)
             if train_sampler is not None:
-                train_sampler.set_epoch(epoch_seed)
+                # The extra seed keeps the sample order of earlier multi-process runs.
+                train_sampler.set_epoch(cfg.system.seed + epoch_seed)
             model.train()
 
             step_in_epoch = 0
@@ -801,29 +736,17 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
 
                 optimizer.zero_grad(set_to_none=True)
-                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
-                if scaler is not None and scaler.is_enabled():
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    grad_norm = _sync_and_clip_grads(
-                        model_params,
-                        logit_scale_mod,
-                        max_norm,
-                        distributed=distributed,
-                        fsdp2=(distributed and dist_strategy == "fsdp2"),
-                    )
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    loss.backward()
-                    grad_norm = _sync_and_clip_grads(
-                        model_params,
-                        logit_scale_mod,
-                        max_norm,
-                        distributed=distributed,
-                        fsdp2=(distributed and dist_strategy == "fsdp2"),
-                    )
-                    optimizer.step()
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                grad_norm = _sync_and_clip_grads(
+                    model_params,
+                    logit_scale_mod,
+                    cfg.optim.grad_clip,
+                    distributed=distributed,
+                    fsdp2=(distributed and dist_strategy == "fsdp2"),
+                )
+                scaler.step(optimizer)
+                scaler.update()
 
                 momentum: float | None = None
                 if ema is not None:
@@ -934,7 +857,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         payload["target"] = ema.target.state_dict()
                     if logit_scale_mod is not None:
                         payload["logit_scale"] = logit_scale_mod.state_dict()
-                    if scaler is not None and scaler.is_enabled():
+                    if scaler.is_enabled():
                         payload["scaler"] = scaler.state_dict()
                     if wsd_cooldown_start_step is not None:
                         payload["wsd_cooldown_start_step"] = wsd_cooldown_start_step

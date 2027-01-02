@@ -69,15 +69,11 @@ from torch import nn
 from torch.utils.data import (
     DataLoader,
     Dataset,
-    DistributedSampler,
     IterableDataset,
-    RandomSampler,
-    Subset,
 )
 
 from cleanjepa import (
     EMAEncoder,
-    MLPProjector,
     PredictionRelation,
     StepProfiler,
     all_gather_with_grad,
@@ -106,8 +102,10 @@ from cleanjepa.configs import (
     to_dict,
 )
 from cleanjepa.data import build_video_dataset, gpu_video_random_resized_crop, split_episodes
+from cleanjepa.data.loaders import build_pretrain_loaders, holdout_split
 from cleanjepa.evaluation import training_log_metrics
 from cleanjepa.masking import build_masker
+from cleanjepa.models.predictor import build_projector
 from cleanjepa.optim import (
     apply_lr_wd,
     build_optimizer,
@@ -118,6 +116,7 @@ from cleanjepa.training import (
     append_jsonl,
     autocast_context,
     call_regularizer,
+    clip_grad_norm,
     compute_wd,
     dataset_fingerprint,
     export_pretrained_bundle,
@@ -265,15 +264,7 @@ def make_datasets(cfg: TrainConfig) -> tuple[Dataset[Any], Dataset[Any] | None]:
             return train_split, build_video_dataset(cfg.data, episodes=val_eps, **common_kwargs)
         return train_ds, None
 
-    total = len(train_ds)
-    if total >= cfg.data.batch_size + 2:
-        val_count = min(max(2, int(total * 0.1)), total - cfg.data.batch_size)
-        perm = torch.randperm(total, generator=torch.Generator().manual_seed(0)).tolist()
-        val_indices = perm[:val_count]
-        train_indices = perm[val_count:]
-        return Subset(train_ds, train_indices), Subset(train_ds, val_indices)
-
-    return train_ds, None
+    return holdout_split(train_ds, cfg.data.batch_size)
 
 
 def extract_clips(batch: Any) -> torch.Tensor:
@@ -412,9 +403,6 @@ def validate(
     use_amp: bool,
 ) -> dict[str, float]:
     """Evaluate held-out validation loss and representation health without altering training RNG."""
-    cpu_rng_state = torch.get_rng_state()
-    cuda_rng_state = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
-    torch.manual_seed(0)
     val_mask_gen = torch.Generator().manual_seed(0)
 
     modules_to_eval = [m for m in (encoder, predictor, projector, ema) if m is not None]
@@ -425,41 +413,38 @@ def validate(
     sum_cos = 0.0
     diag_batches: list[torch.Tensor] = []
 
-    try:
-        with ExitStack() as stack:
-            for mod in modules_to_eval:
-                stack.enter_context(eval_mode(mod))
-            for batch_idx, batch in enumerate(val_loader):
-                if batch_idx >= MAX_VAL_BATCHES:
-                    break
-                clips = extract_clips(batch).to(device, non_blocking=device.type == "cuda")
-                bsz = clips.size(0)
-                loss, pred_loss, reg_loss, cos_sim, diag_emb, _ = video_forward_loss(
-                    clips_btchw=clips,
-                    enc_run=encoder,
-                    pred_run=predictor,
-                    proj_run=projector,
-                    ema=ema,
-                    objective=objective,
-                    masker=masker,
-                    mask_gen=val_mask_gen,
-                    img_size=cfg.encoder.img_size,
-                    random_crop=False,
-                    device=device,
-                    amp_dtype=amp_dtype,
-                    use_amp=use_amp,
-                    reg_weight=cfg.objective.weight,
-                )
-                total_samples += bsz
-                sum_loss += float(loss.item()) * bsz
-                sum_pred += float(pred_loss.item()) * bsz
-                sum_reg += float(reg_loss.item()) * bsz
-                sum_cos += float(cos_sim.item()) * bsz
-                diag_batches.append(diag_emb.cpu())
-    finally:
-        torch.set_rng_state(cpu_rng_state)
-        if cuda_rng_state is not None:
-            torch.cuda.set_rng_state(cuda_rng_state, device)
+    fork_devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=fork_devices), ExitStack() as stack:
+        torch.manual_seed(0)
+        for mod in modules_to_eval:
+            stack.enter_context(eval_mode(mod))
+        for batch_idx, batch in enumerate(val_loader):
+            if batch_idx >= MAX_VAL_BATCHES:
+                break
+            clips = extract_clips(batch).to(device, non_blocking=device.type == "cuda")
+            bsz = clips.size(0)
+            loss, pred_loss, reg_loss, cos_sim, diag_emb, _ = video_forward_loss(
+                clips_btchw=clips,
+                enc_run=encoder,
+                pred_run=predictor,
+                proj_run=projector,
+                ema=ema,
+                objective=objective,
+                masker=masker,
+                mask_gen=val_mask_gen,
+                img_size=cfg.encoder.img_size,
+                random_crop=False,
+                device=device,
+                amp_dtype=amp_dtype,
+                use_amp=use_amp,
+                reg_weight=cfg.objective.weight,
+            )
+            total_samples += bsz
+            sum_loss += float(loss.item()) * bsz
+            sum_pred += float(pred_loss.item()) * bsz
+            sum_reg += float(reg_loss.item()) * bsz
+            sum_cos += float(cos_sim.item()) * bsz
+            diag_batches.append(diag_emb.cpu())
 
     if total_samples == 0:
         return {}
@@ -495,72 +480,21 @@ def main(argv: Sequence[str] | None = None) -> None:
         use_amp, amp_dtype, use_scaler = resolve_amp(cfg.system.amp, device)
         strategy = cfg.system.dist_strategy
 
-        if distributed and cfg.data.batch_size % world_size != 0:
-            raise SystemExit(
-                f"data.batch_size ({cfg.data.batch_size}) must be divisible by "
-                f"world_size ({world_size})."
-            )
-        rank_batch = cfg.data.batch_size // world_size if distributed else cfg.data.batch_size
-
         train_ds, val_ds = make_datasets(cfg)
         is_iterable = isinstance(train_ds, IterableDataset)
         shuffle_rng = torch.Generator()
-        dist_sampler: DistributedSampler[Any] | None = None
         pin_memory = device.type == "cuda"
-        if is_iterable:
-            train_loader: DataLoader[Any] = DataLoader(
-                train_ds,
-                batch_size=rank_batch,
-                drop_last=True,
-                num_workers=cfg.data.num_workers,
-                pin_memory=pin_memory,
-            )
-            steps_per_epoch = cfg.steps_per_epoch
-        elif distributed:
-            dist_sampler = DistributedSampler(
-                train_ds,
-                num_replicas=world_size,
-                rank=rank,
-                shuffle=True,
-                drop_last=True,
-            )
-            train_loader = DataLoader(
-                train_ds,
-                batch_size=rank_batch,
-                sampler=dist_sampler,
-                drop_last=True,
-                num_workers=cfg.data.num_workers,
-                pin_memory=pin_memory,
-                generator=torch.Generator(),
-            )
-            steps_per_epoch = len(train_loader)
-        else:
-            train_loader = DataLoader(
-                train_ds,
-                batch_size=rank_batch,
-                sampler=RandomSampler(train_ds, generator=shuffle_rng),
-                drop_last=True,
-                num_workers=cfg.data.num_workers,
-                pin_memory=pin_memory,
-                generator=torch.Generator(),
-            )
-            steps_per_epoch = len(train_loader)
-        if not is_iterable and steps_per_epoch == 0:
-            raise SystemExit(
-                f"data.batch_size={cfg.data.batch_size} is larger than the training dataset "
-                f"({len(train_ds)} samples)."
-            )
-
-        val_loader: DataLoader[Any] | None = None
-        if val_ds is not None:
-            val_loader = DataLoader(
-                val_ds,
-                batch_size=min(rank_batch, len(val_ds)),
-                shuffle=False,
-                drop_last=False,
-                num_workers=cfg.data.num_workers,
-                pin_memory=pin_memory,
-            )
+        train_loader, val_loader = build_pretrain_loaders(
+            cfg.data,
+            train_ds,
+            val_ds,
+            rank=rank,
+            world_size=world_size,
+            pin_memory=pin_memory,
+            shuffle_rng=shuffle_rng,
+        )
+        dist_sampler = train_loader.sampler if distributed and not is_iterable else None
+        steps_per_epoch = cfg.steps_per_epoch if is_iterable else len(train_loader)
 
         # Build orthogonal components from registries.
         raw_encoder = build_encoder(cfg.encoder).to(device)
@@ -576,17 +510,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         raw_projector: nn.Module | None = None
         if ema is None:
-            if cfg.objective.use_projector:
-                raw_projector = MLPProjector(
-                    raw_encoder.embed_dim,
-                    cfg.objective.proj_dim,
-                    hidden_dim=cfg.objective.proj_hidden_dim,
-                    relu_out=(cfg.objective.name == "rdmreg"),
-                    use_bn=cfg.objective.use_bn,
-                    cosine_out=cfg.objective.cosine_out,
-                ).to(device)
-            else:
-                raw_projector = nn.Identity().to(device)
+            raw_projector = build_projector(cfg.objective, raw_encoder.embed_dim).to(device)
 
         total_steps = cfg.epochs * steps_per_epoch
         mask_gen = torch.Generator().manual_seed(cfg.system.seed + 1)
@@ -666,7 +590,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         if resume_ckpt is not None:
             load_optimizer_state_dict(optimizer, resume_ckpt["optimizer"])
-            if scaler is not None and "scaler" in resume_ckpt:
+            if "scaler" in resume_ckpt:
                 scaler.load_state_dict(resume_ckpt["scaler"])
 
         lr_schedule = make_lr_schedule(
@@ -748,23 +672,11 @@ def main(argv: Sequence[str] | None = None) -> None:
 
                 with profiler.stage("backward_update") if profiler else nullcontext():
                     optimizer.zero_grad(set_to_none=True)
-                    max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
-                    if scaler is not None and scaler.is_enabled():
-                        scaler.scale(loss).backward()
-                        scaler.unscale_(optimizer)
-                        norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
-                        grad_norm = float(
-                            (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
-                        )
-                        scaler.step(optimizer)
-                        scaler.update()
-                    else:
-                        loss.backward()
-                        norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
-                        grad_norm = float(
-                            (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
-                        )
-                        optimizer.step()
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    grad_norm = clip_grad_norm(trainable_params, cfg.optim.grad_clip)
+                    scaler.step(optimizer)
+                    scaler.update()
 
                     momentum: float | None = None
                     if ema is not None:
@@ -921,7 +833,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         payload["projector"] = proj_state
                     if ema is not None:
                         payload["target"] = ema.target.state_dict()
-                    if scaler is not None and scaler.is_enabled():
+                    if scaler.is_enabled():
                         payload["scaler"] = scaler.state_dict()
                     if wsd_cooldown_start_step is not None:
                         payload["wsd_cooldown_start_step"] = wsd_cooldown_start_step

@@ -20,7 +20,7 @@ from cleanjepa.checkpoint import load_world_model
 from cleanjepa.models import MaskedPredictor, build_encoder, register_encoder
 from cleanjepa.models.ac_predictor import block_causal_mask
 from cleanjepa.models.encoders import ENCODERS
-from cleanjepa.models.predictor import ARPredictor, rep_relu
+from cleanjepa.models.predictor import ARPredictor, build_projector, rep_relu
 from cleanjepa.models.vit import TransformerBlock
 
 
@@ -2074,3 +2074,17 @@ def test_vit_multires_pos_embed_interpolation():
     for bad_hw in ((100, 96), (96, 100)):
         with pytest.raises(ValueError, match=r"patch_size.*16"):
             enc(torch.randn(1, 3, *bad_hw))
+
+
+def test_build_projector_follows_the_objective_settings():
+    from cleanjepa.configs.schema import ObjectiveConfig
+
+    cfg = ObjectiveConfig(name="sigreg", proj_dim=4, proj_hidden_dim=8, use_bn=True, cosine_out=False)
+    projector = build_projector(cfg, embed_dim=6)
+    assert [tuple(p.shape) for p in projector.parameters()] == [(8, 6), (8,), (8,), (8,), (4, 8), (4,)]
+    x = torch.randn(16, 6)
+    assert projector(x).min() < 0
+    cfg.name = "rdmreg"  # Rectified targets need non-negative features.
+    assert build_projector(cfg, embed_dim=6)(x).min() == 0
+    cfg.use_projector = False
+    assert build_projector(cfg, embed_dim=6)(x) is x

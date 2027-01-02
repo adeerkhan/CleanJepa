@@ -676,7 +676,7 @@ def main() -> None:
         optimizer.load_state_dict(ckpt["optimizer"])
         if "scheduler" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler"])
-        if "scaler" in ckpt and scaler is not None:
+        if "scaler" in ckpt:
             scaler.load_state_dict(ckpt["scaler"])
         if dsreg_optimizer is not None:
             dsreg_optimizer.load_state_dict(ckpt["dsreg_optimizer"])
@@ -833,16 +833,11 @@ def main() -> None:
                     loss = loss + args.split_inv_weight * split_inv
 
             optimizer.zero_grad(set_to_none=True)
-            if scaler is not None:
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
-                optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
             if dsreg_head is not None:
                 # One step of the DSReg head on the gathered batch; its loss reaches only the head.
                 dsreg_loss, dsreg_stats = dsreg_head(
@@ -957,7 +952,7 @@ def main() -> None:
             out = Path(args.save_dir)
             out.mkdir(parents=True, exist_ok=True)
             extra = {"scheduler": scheduler.state_dict(), "steps_per_epoch": len(loader)}
-            if scaler is not None:
+            if scaler.is_enabled():
                 extra["scaler"] = scaler.state_dict()
             if dsreg_optimizer is not None:
                 extra["dsreg_optimizer"] = dsreg_optimizer.state_dict()
